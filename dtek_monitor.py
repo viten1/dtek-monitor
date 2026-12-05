@@ -597,7 +597,41 @@ def main() -> int:
                 if group:
                     st["group"] = group
 
-                # --- поточне відключення ---
+                # --- стан за графіком: повідомляємо одразу, не чекаючи оновлення сайту ---
+                info = (resp.get("data") or {}).get(a["house"]) or {}
+                s0 = parse_dt(str(info.get("start_date") or ""))
+                e0 = parse_dt(str(info.get("end_date") or ""))
+                site_off = bool(s0 and e0 and s0 <= now <= e0)
+                sched_seen = st.setdefault("sched_seen", {})
+                sched_notified = st.setdefault("sched_notified", {})
+                if fact and group:
+                    cur = next(((s, e) for s, e in schedule_intervals(fact, group, now) if s <= now < e), None)
+                    cur_key = f"off|{cur[0].isoformat()}|{cur[1].isoformat()}" if cur else "on"
+                    for cid in recipients(a, owner, guests):
+                        prev = sched_seen.get(cid)
+                        sched_seen[cid] = cur_key
+                        if prev is None or prev == cur_key:
+                            continue
+                        lbl = label if cid == owner else (a.get("guest_label") or label)
+                        text = None
+                        if cur and not site_off:
+                            text = ("⏰ Відключення за графіком (сайт ДТЕК ще не оновився)\n\n"
+                                    + address_block(resp, a["house"], lbl, fact, group, now))
+                            sched_notified[cid] = "off"
+                        elif not cur and prev.startswith("off|") and site_off:
+                            e_prev = datetime.fromisoformat(prev.split("|")[2])
+                            text = (f"🟢 <b>{esc(lbl)}</b>\nЗа графіком світло мало з'явитися о {hhmm(e_prev, now)}.\n"
+                                    f"Чекаю підтвердження з сайту ДТЕК.")
+                            sched_notified[cid] = "on"
+                        if text:
+                            try:
+                                tg_send(cid, text, html=True)
+                                if cid == owner:
+                                    log.append([stamp(), label, text.replace("\n", " | ")])
+                            except Exception as e2:  # noqa: BLE001
+                                print(f"[{label}] графік-стан не надіслано {cid}: {e2}", file=sys.stderr)
+
+                # --- поточне відключення (дані сайту) ---
                 fp = fingerprint(resp, a["house"])
                 guest_fp = st.setdefault("guest_fp", {})
                 for cid in recipients(a, owner, guests):
@@ -609,6 +643,12 @@ def main() -> int:
                     text = address_block(resp, a["house"], lbl, fact, group, now)
                     if prev_fp is None:
                         text = "🔌 Моніторинг запущено\n\n" + text
+                    elif sched_notified.get(cid) == "off" and site_off:
+                        text = "✅ Сайт ДТЕК підтвердив відключення\n\n" + text
+                        sched_notified.pop(cid, None)
+                    elif sched_notified.get(cid) == "on" and not site_off:
+                        text = "✅ Сайт ДТЕК підтвердив: світло є\n\n" + text
+                        sched_notified.pop(cid, None)
                     try:
                         tg_send(cid, text, html=True)
                         if is_owner:
