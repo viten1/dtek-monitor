@@ -37,6 +37,8 @@ AJAX_URL = f"{BASE}/ua/ajax"
 STATE_FILE = Path(__file__).with_name("state.json")
 STATE_URL = os.environ.get("STATE_URL", "").strip()
 STATE_KEY = os.environ.get("STATE_KEY", "").strip()
+# Запит «поточний стан» від користувачів (chat_id через кому) — передає Apps Script.
+STATUS_FOR = [c.strip() for c in os.environ.get("STATUS_FOR", "").split(",") if c.strip()]
 KYIV = ZoneInfo("Europe/Kyiv")
 
 JS_POST = """
@@ -425,13 +427,48 @@ def main() -> int:
             state.pop("_no_fact", None)
 
         addresses = json.loads(os.environ["ADDRESSES"])
-        try:
-            poll_start(state, owner)
-        except Exception as e:  # noqa: BLE001
-            print(f"[getUpdates] помилка: {e}", file=sys.stderr)
+        now = datetime.now(KYIV)
+
+        # --- режим «поточний стан на запит»: лише відповідь, стан не змінюємо ---
+        if STATUS_FOR:
+            guests = state.get("_guests") or {}
+            for cid in STATUS_FOR:
+                parts = []
+                for a in addresses:
+                    if cid not in recipients(a, owner, guests):
+                        continue
+                    lbl = a.get("label") if cid == owner else (a.get("guest_label") or a.get("label"))
+                    lbl = lbl or f'{a["street"]}, {a["house"]}'
+                    try:
+                        resp = get_house(page, token, a["city"], a["street"])
+                        if not resp.get("result", True):
+                            raise RuntimeError("сайт відповів помилкою")
+                        text = humanize(resp, a["house"], lbl)
+                        key = f'{a["city"]}|{a["street"]}|{a["house"]}'
+                        group = a.get("group") or find_group(resp, a["house"]) or \
+                            (state.get(key) or {}).get("group")
+                        if fact and group:
+                            smap = schedule_map(fact, group, now)
+                            if smap:
+                                text += "\n\n" + schedule_text(smap, lbl, group, fact, now)
+                    except Exception as e:  # noqa: BLE001
+                        text = f"⚠️ {lbl}: не вдалося отримати дані ({str(e)[:150]})"
+                    parts.append(text)
+                if parts:
+                    try:
+                        tg_send(cid, "📍 Поточний стан\n\n" + "\n\n— — —\n\n".join(parts))
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[стан на запит] не надіслано {cid}: {e}", file=sys.stderr)
+            browser.close()
+            return 0
+
+        if not STATE_URL:  # без Apps Script підписників реєструє сам бот
+            try:
+                poll_start(state, owner)
+            except Exception as e:  # noqa: BLE001
+                print(f"[getUpdates] помилка: {e}", file=sys.stderr)
         guests = state.setdefault("_guests", {})
         failed = []
-        now = datetime.now(KYIV)
 
         for a in addresses:
             key = f'{a["city"]}|{a["street"]}|{a["house"]}'
