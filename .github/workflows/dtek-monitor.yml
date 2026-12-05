@@ -1,0 +1,38 @@
+name: dtek-monitor
+
+on:
+  workflow_dispatch:        # запуск з Google Apps Script кожні 15 хв (і вручну)
+  schedule:
+    - cron: "37 * * * *"    # запасний запуск раз на годину, якщо Google не спрацює
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dtek-monitor
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Run monitor
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ADDRESSES: ${{ secrets.ADDRESSES }}
+          STATE_URL: ${{ secrets.STATE_URL }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: python dtek_monitor.py
