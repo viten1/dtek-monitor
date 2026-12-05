@@ -2,6 +2,11 @@ name: dtek-monitor
 
 on:
   workflow_dispatch:        # запуск з Google Apps Script кожні 15 хв (і вручну)
+    inputs:
+      status_for:
+        description: "chat_id через кому — надіслати поточний стан на запит"
+        required: false
+        default: ""
   schedule:
     - cron: "37 * * * *"    # запасний запуск раз на годину, якщо Google не спрацює
 
@@ -9,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dtek-monitor
+  group: dtek-${{ inputs.status_for && 'status' || 'monitor' }}
 
 jobs:
   check:
@@ -35,4 +40,5 @@ jobs:
           ADDRESSES: ${{ secrets.ADDRESSES }}
           STATE_URL: ${{ secrets.STATE_URL }}
           STATE_KEY: ${{ secrets.STATE_KEY }}
+          STATUS_FOR: ${{ inputs.status_for }}
         run: python dtek_monitor.py
