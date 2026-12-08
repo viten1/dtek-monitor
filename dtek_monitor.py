@@ -326,6 +326,7 @@ def schedule_text(smap: dict, label: str, group: str, fact: dict, now: datetime)
 
 MONTHS = ["січня", "лютого", "березня", "квітня", "травня", "червня", "липня",
           "серпня", "вересня", "жовтня", "листопада", "грудня"]
+SEND_IMAGES = os.environ.get("SEND_IMAGES", "0") == "1"  # картинка дня вимкнена
 REMIND_MIN = int(os.environ.get("REMIND_MIN", "30"))  # за скільки хв попереджати
 
 
@@ -836,7 +837,7 @@ def main() -> int:
             return images[group]
 
         def notify(cid, text, group=None, label=""):
-            img = picture(group) if group else None
+            img = picture(group) if (group and SEND_IMAGES) else None
             try:
                 if img:
                     tg_photo(cid, img, text)
