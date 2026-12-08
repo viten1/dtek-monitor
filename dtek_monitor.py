@@ -911,12 +911,6 @@ def main() -> int:
                         if not changed or notify(cid, msg_off(lbl, lt, now, updated=True), None, label):
                             light[cid] = cur_key
 
-                    # 5. підтвердження з сайту ДТЕК
-                    if lt["site_off"] and confirmed.get(cid) != lt["site_start"].isoformat():
-                        until = hhmm(lt["until"], now) if lt["until"] else "—"
-                        if notify(cid, f"✅ <b>{esc(lbl)}</b> — сайт ДТЕК підтвердив: світла немає до {until}", None, label):
-                            confirmed[cid] = lt["site_start"].isoformat()
-
                     # 2. світло повертається скоро
                     if lt["off"] and lt["until"]:
                         left = (lt["until"] - now).total_seconds() / 60
