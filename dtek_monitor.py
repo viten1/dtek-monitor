@@ -473,10 +473,11 @@ def light_state(resp: dict, house: str, fact, group, now: datetime) -> dict:
     }
 
 
-def next_line(nxt, now: datetime, prefix: str = "Наступне відключення") -> str:
+def next_line(nxt, now: datetime, prefix: str = "Далі відключення") -> str:
     s, e = nxt
-    when = "" if s.date() == now.date() else f"{day_word(s.date(), now)}, "
-    return f"{prefix}: {when}{t24(s)}–{t24(e)} (<b>{dur((e - s).total_seconds() / 60)}</b>)"
+    when = "" if s.date() == now.date() else f"{day_word(s.date(), now)} "
+    return (f"{prefix} через <b>{dur((s - now).total_seconds() / 60)}</b>: "
+            f"{when}з {t24(s)} до {t24(e)}, на <b>{dur((e - s).total_seconds() / 60)}</b>")
 
 
 def msg_off(lbl, lt, now, updated=False) -> str:
@@ -496,8 +497,7 @@ def msg_off(lbl, lt, now, updated=False) -> str:
 def msg_on(lbl, lt, now) -> str:
     lines = [f"🟢 <b>{esc(lbl)}</b> — світло є"]
     if lt["next"]:
-        s = lt["next"][0]
-        lines.append(f"До наступного відключення <b>{dur((s - now).total_seconds() / 60)}</b> (о {hhmm(s, now)})")
+        lines.append(next_line(lt["next"], now))
     elif lt["has_schedule"]:
         lines.append("Наступних відключень за графіком немає")
     return "\n".join(lines)
@@ -524,12 +524,10 @@ def status_lines(lbl, lt, now) -> str:
         if lt["until"]:
             lines.append(f"Повернеться о <b>{hhmm(lt['until'], now)}</b> · через <b>{dur((lt['until'] - now).total_seconds() / 60)}</b>")
         if lt["next"]:
-            lines.append(next_line(lt["next"], now, "Далі відключення"))
+            lines.append(next_line(lt["next"], now))
     else:
         lines = [f"🟢 <b>{esc(lbl)}</b> — світло є"]
         if lt["next"]:
-            s = lt["next"][0]
-            lines.append(f"Світло має бути ще <b>{dur((s - now).total_seconds() / 60)}</b>")
             lines.append(next_line(lt["next"], now))
         elif lt["has_schedule"]:
             lines.append("Наступних відключень за графіком немає")
