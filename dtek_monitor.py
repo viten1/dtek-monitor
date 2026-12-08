@@ -21,6 +21,7 @@ ADDRESSES, у кожному об'єкті:
 import argparse
 import hashlib
 import json
+import re
 import os
 import sys
 import urllib.parse
@@ -348,7 +349,9 @@ def dur(minutes: float) -> str:
 
 def hhmm(dt: datetime, now: datetime) -> str:
     t = dt.strftime("%H:%M")
-    return t if dt.date() == now.date() else f"{t} ({day_word(dt.date(), now)})"
+    if dt.date() == now.date() or (t == "00:00" and (dt.date() - now.date()).days == 1):
+        return t
+    return f"{t} ({day_word(dt.date(), now)})"
 
 
 def schedule_intervals(fact: dict, group: str, now: datetime) -> list:
@@ -435,6 +438,237 @@ def address_block(resp: dict, house: str, label: str, fact, group, now: datetime
             if fact.get("update"):
                 lines.append(f"Оновлено ДТЕК: {esc(fact['update'])}")
     return "\n".join(lines)
+
+
+# ---------- повідомлення v2: короткі події + картинка дня ----------
+
+def label_for(a: dict, cid: str, owner: str) -> str:
+    lbl = a.get("label") if cid == owner else (a.get("guest_label") or a.get("label"))
+    return lbl or f'{a["street"]}, {a["house"]}'
+
+
+def t24(dt: datetime) -> str:
+    return dt.strftime("%H:%M")
+
+
+def light_state(resp: dict, house: str, fact, group, now: datetime) -> dict:
+    """Зведений стан: чи є світло, до якої пори і яке наступне відключення."""
+    info = (resp.get("data") or {}).get(house) or {}
+    s0 = parse_dt(str(info.get("start_date") or ""))
+    e0 = parse_dt(str(info.get("end_date") or ""))
+    ivs = schedule_intervals(fact, group, now) if (fact and group) else []
+    site_off = bool(s0 and e0 and s0 <= now <= e0)
+    cur = next(((s, e) for s, e in ivs if s <= now < e), None)
+    off = site_off or bool(cur)
+    until = e0 if site_off else (cur[1] if cur else None)
+    after = until if (off and until) else now
+    cands = [(s, e) for s, e in ivs if s > after]
+    if s0 and e0 and s0 > after:
+        cands.append((s0, e0))
+    return {
+        "off": off, "until": until, "site_off": site_off, "site_start": s0,
+        "next": min(cands) if cands else None, "has_schedule": bool(fact and group),
+        "kind": str(info.get("sub_type") or "").strip(),
+    }
+
+
+def next_line(nxt, now: datetime, prefix: str = "Наступне відключення") -> str:
+    s, e = nxt
+    when = "" if s.date() == now.date() else f"{day_word(s.date(), now)}, "
+    return f"{prefix}: {when}{t24(s)}–{t24(e)} (<b>{dur((e - s).total_seconds() / 60)}</b>)"
+
+
+def msg_off(lbl, lt, now, updated=False) -> str:
+    head = "світла немає, час оновлено" if updated else "світло вимкнули"
+    lines = [f"🔴 <b>{esc(lbl)}</b> — {head}"]
+    if lt["until"]:
+        lines.append(f"Повернеться о <b>{hhmm(lt['until'], now)}</b> · через <b>{dur((lt['until'] - now).total_seconds() / 60)}</b>")
+    else:
+        lines.append("Час повернення поки невідомий")
+    if lt["next"]:
+        lines.append(next_line(lt["next"], now))
+    elif lt["has_schedule"]:
+        lines.append("Наступних відключень за графіком немає")
+    return "\n".join(lines)
+
+
+def msg_on(lbl, lt, now) -> str:
+    lines = [f"🟢 <b>{esc(lbl)}</b> — світло є"]
+    if lt["next"]:
+        s = lt["next"][0]
+        lines.append(f"До наступного відключення <b>{dur((s - now).total_seconds() / 60)}</b> (о {hhmm(s, now)})")
+    elif lt["has_schedule"]:
+        lines.append("Наступних відключень за графіком немає")
+    return "\n".join(lines)
+
+
+def msg_back_soon(lbl, lt, now) -> str:
+    u = lt["until"]
+    line2 = f"о {hhmm(u, now)}"
+    if lt["next"]:
+        s = lt["next"][0]
+        line2 += f" · далі світло буде <b>{dur((s - u).total_seconds() / 60)}</b>, до {hhmm(s, now)}"
+    return f"🟢 <b>{esc(lbl)}</b> — світло повертається через <b>{dur((u - now).total_seconds() / 60)}</b>\n{line2}"
+
+
+def msg_soon_off(lbl, nxt, now) -> str:
+    s, e = nxt
+    return (f"⚠️ <b>{esc(lbl)}</b> — відключення через <b>{dur((s - now).total_seconds() / 60)}</b>\n"
+            f"о {hhmm(s, now)} на <b>{dur((e - s).total_seconds() / 60)}</b>, до {hhmm(e, now)}")
+
+
+def status_lines(lbl, lt, now) -> str:
+    if lt["off"]:
+        lines = [f"🔴 <b>{esc(lbl)}</b> — світла немає"]
+        if lt["until"]:
+            lines.append(f"Повернеться о <b>{hhmm(lt['until'], now)}</b> · через <b>{dur((lt['until'] - now).total_seconds() / 60)}</b>")
+        if lt["next"]:
+            lines.append(next_line(lt["next"], now, "Далі: відключення"))
+    else:
+        lines = [f"🟢 <b>{esc(lbl)}</b> — світло є"]
+        if lt["next"]:
+            s = lt["next"][0]
+            lines.append(f"Світло має бути ще <b>{dur((s - now).total_seconds() / 60)}</b>")
+            lines.append(next_line(lt["next"], now))
+        elif lt["has_schedule"]:
+            lines.append("Наступних відключень за графіком немає")
+    return "\n".join(lines)
+
+
+def day_schedule_text(fact, group, now) -> str:
+    smap = schedule_map(fact, group, now)
+    lines = [f"📅 <b>Графік</b>, черга {group.replace('GPV', '')}"]
+    for iso, iv in smap.items():
+        d = datetime.fromisoformat(iso).date()
+        name = day_word(d, now)
+        lines.append(f"<b>{name[0].upper() + name[1:]}</b>")
+        if not iv:
+            lines.append("🟢 відключень немає")
+            continue
+        total = 0
+        for part in iv.split(", "):
+            a, b = part.split("–")
+            lines.append(f"🔴 {a}–{'00:00' if b == '24:00' else b}")
+            ha, ma = map(int, a.split(":"))
+            hb, mb = map(int, b.split(":"))
+            total += (hb * 60 + mb) - (ha * 60 + ma)
+        lines.append(f"Без світла: <b>{dur(total)}</b>")
+    if fact.get("update"):
+        lines.append(f"Оновлено ДТЕК: {esc(fact['update'])}")
+    return "\n".join(lines)
+
+
+def msg_schedule(group, smap, fact, now) -> str:
+    lines = [f"📅 <b>Графік змінився</b> · черга {group.replace('GPV', '')}"]
+    for iso, iv in smap.items():
+        d = datetime.fromisoformat(iso).date()
+        name = "Сьогодні" if d == now.date() else "Завтра" if (d - now.date()).days == 1 else ""
+        body = " · ".join(f"🔴 {p.replace('24:00', '00:00')}" for p in iv.split(", ")) if iv else "🟢 відключень немає"
+        lines.append(f"{name} {d:%d.%m}: {body}".strip())
+    if fact.get("update"):
+        lines.append(f"Оновлено ДТЕК: {esc(fact['update'])}")
+    return "\n".join(lines)
+
+
+# ---------- картинка: смуга доби ----------
+
+FONT_PATHS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+]
+
+
+def _font(size):
+    from PIL import ImageFont
+    for p in FONT_PATHS:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
+def day_image(fact, group, now):
+    """PNG зі смугою доби (сьогодні, і завтра — якщо графік уже є)."""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:  # noqa: BLE001
+        return None
+    days = []
+    for k, groups in (fact.get("data") or {}).items():
+        try:
+            d = datetime.fromtimestamp(int(k), KYIV).date()
+        except Exception:  # noqa: BLE001
+            continue
+        if d >= now.date() and isinstance(groups, dict) and group in groups:
+            days.append((d, groups[group] or {}))
+    days.sort(key=lambda x: x[0])
+    days = days[:2]
+    if not days:
+        return None
+
+    W, PAD, BAR_H, ROW_H = 1000, 40, 56, 150
+    H = 70 + ROW_H * len(days) + 40
+    green, red, grid, text, muted = (46, 160, 90), (214, 69, 65), (225, 228, 232), (30, 33, 38), (110, 116, 124)
+    img = Image.new("RGB", (W, H), (255, 255, 255))
+    dr = ImageDraw.Draw(img)
+    f_title, f_day, f_hr = _font(30), _font(24), _font(18)
+    dr.text((PAD, 22), f"Черга {group.replace('GPV', '')} · графік відключень", fill=text, font=f_title)
+    bar_w = W - 2 * PAD
+    for row, (d, cells) in enumerate(days):
+        y0 = 80 + row * ROW_H
+        name = day_word(d, now)
+        dr.text((PAD, y0), name[0].upper() + name[1:], fill=text, font=f_day)
+        by = y0 + 40
+        slots = []
+        for h in range(1, 25):
+            v = str(cells.get(str(h), cells.get(h, "yes")))
+            slots.extend(HALF.get(v, (0, 0)))
+        sw = bar_w / 48
+        for i, on in enumerate(slots):
+            x = PAD + i * sw
+            dr.rectangle([x, by, x + sw + 1, by + BAR_H], fill=green if on else red)
+        for h in range(0, 25):
+            x = PAD + h * 2 * sw
+            dr.line([x, by, x, by + BAR_H], fill=(255, 255, 255) if 0 < h < 24 else grid, width=1)
+            if h % 3 == 0:
+                lbl = f"{h:02d}"
+                tw = dr.textlength(lbl, font=f_hr)
+                dr.text((x - tw / 2, by + BAR_H + 6), lbl, fill=muted, font=f_hr)
+        if d == now.date():
+            x = PAD + (now.hour * 60 + now.minute) / 1440 * bar_w
+            dr.rectangle([x - 2, by - 10, x + 2, by + BAR_H + 4], fill=text)
+            dr.polygon([(x - 9, by - 16), (x + 9, by - 16), (x, by - 4)], fill=text)
+    ly = H - 34
+    dr.rectangle([PAD, ly, PAD + 22, ly + 22], fill=green)
+    dr.text((PAD + 30, ly), "світло є", fill=muted, font=f_hr)
+    dr.rectangle([PAD + 140, ly, PAD + 162, ly + 22], fill=red)
+    dr.text((PAD + 170, ly), "світла немає", fill=muted, font=f_hr)
+    import io
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def tg_photo(chat_id: str, png: bytes, caption: str) -> None:
+    import uuid
+    token = os.environ["TELEGRAM_TOKEN"]
+    boundary = uuid.uuid4().hex
+    parts = []
+    for k, v in (("chat_id", chat_id), ("caption", caption[:1024]), ("parse_mode", "HTML")):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="day.png"\r\n'
+        f'Content-Type: image/png\r\n\r\n'.encode() + png + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendPhoto", data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    with urllib.request.urlopen(req, timeout=60) as r:
+        res = json.loads(r.read().decode())
+    if not res.get("ok"):
+        raise RuntimeError(f"sendPhoto: {res}")
 
 
 # ---------- state ----------
@@ -548,29 +782,42 @@ def main() -> int:
         # --- режим «поточний стан на запит»: лише відповідь, стан не змінюємо ---
         if STATUS_FOR:
             guests = state.get("_guests") or {}
+            houses = {}
+            for a in addresses:
+                key = f'{a["city"]}|{a["street"]}|{a["house"]}'
+                try:
+                    resp = get_house(page, token, a["city"], a["street"])
+                    if not resp.get("result", True):
+                        raise RuntimeError("сайт відповів помилкою")
+                    group = a.get("group") or find_group(resp, a["house"]) or (state.get(key) or {}).get("group")
+                    houses[key] = (resp, group, None)
+                except Exception as e:  # noqa: BLE001
+                    houses[key] = (None, None, e)
+            tnow = datetime.now(KYIV)
             for cid in STATUS_FOR:
-                parts = []
+                parts, groups = [], []
                 for a in addresses:
                     if cid not in recipients(a, owner, guests):
                         continue
-                    lbl = a.get("label") if cid == owner else (a.get("guest_label") or a.get("label"))
-                    lbl = lbl or f'{a["street"]}, {a["house"]}'
-                    try:
-                        resp = get_house(page, token, a["city"], a["street"])
-                        if not resp.get("result", True):
-                            raise RuntimeError("сайт відповів помилкою")
-                        key = f'{a["city"]}|{a["street"]}|{a["house"]}'
-                        group = a.get("group") or find_group(resp, a["house"]) or \
-                            (state.get(key) or {}).get("group")
-                        text = address_block(resp, a["house"], lbl, fact, group, datetime.now(KYIV))
-                    except Exception as e:  # noqa: BLE001
-                        text = f"⚠️ <b>{esc(lbl)}</b>: не вдалося отримати дані ({esc(str(e)[:150])})"
-                    parts.append(text)
-                if parts:
-                    try:
-                        tg_send(cid, "📍 Поточний стан\n\n" + "\n\n— — —\n\n".join(parts), html=True)
-                    except Exception as e:  # noqa: BLE001
-                        print(f"[стан на запит] не надіслано {cid}: {e}", file=sys.stderr)
+                    lbl = label_for(a, cid, owner)
+                    key = f'{a["city"]}|{a["street"]}|{a["house"]}'
+                    resp, group, err = houses[key]
+                    if err is not None:
+                        parts.append(f"⚠️ <b>{esc(lbl)}</b>: не вдалося отримати дані ({esc(str(err)[:150])})")
+                        continue
+                    lt = light_state(resp, a["house"], fact, group, tnow)
+                    parts.append(status_lines(lbl, lt, tnow))
+                    if fact and group and group not in groups:
+                        groups.append(group)
+                if not parts:
+                    continue
+                text = f"📍 <b>Поточний стан</b> · {tnow:%H:%M}\n\n" + "\n\n".join(parts)
+                for g in groups:
+                    text += "\n\n" + day_schedule_text(fact, g, tnow)
+                try:
+                    tg_send(cid, text, html=True)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[стан на запит] не надіслано {cid}: {e}", file=sys.stderr)
             browser.close()
             return 0
 
@@ -581,6 +828,28 @@ def main() -> int:
                 print(f"[getUpdates] помилка: {e}", file=sys.stderr)
         guests = state.setdefault("_guests", {})
         failed = []
+        images = {}
+
+        def picture(group):
+            if group not in images:
+                images[group] = day_image(fact, group, now) if (fact and group) else None
+            return images[group]
+
+        def notify(cid, text, group=None, label=""):
+            img = picture(group) if group else None
+            try:
+                if img:
+                    tg_photo(cid, img, text)
+                else:
+                    tg_send(cid, text, html=True)
+                if cid == owner:
+                    log.append([stamp(), label, re.sub(r"<[^>]+>", "", text).replace("\n", " | ")])
+                return True
+            except Exception as e:  # noqa: BLE001
+                print(f"[{label}] не надіслано {cid}: {e}", file=sys.stderr)
+                return False
+
+        sched_sent = state.setdefault("_sched_seen", {})  # графік: група -> {cid: smap}
 
         for a in addresses:
             key = f'{a["city"]}|{a["street"]}|{a["house"]}'
@@ -596,108 +865,94 @@ def main() -> int:
                 group = a.get("group") or find_group(resp, a["house"]) or st.get("group")
                 if group:
                     st["group"] = group
+                lt = light_state(resp, a["house"], fact, group, now)
+                cur_key = f"off|{lt['until'].isoformat()}" if lt["off"] and lt["until"] else ("off|?" if lt["off"] else "on")
+                light = st.setdefault("light", {})
+                confirmed = st.setdefault("confirmed", {})
+                remind_off = st.setdefault("remind_off", {})
+                remind_on = st.setdefault("remind_on", {})
+                migrated = "fp" in st  # стан зі старої версії бота: без привітань
 
-                # --- стан за графіком: повідомляємо одразу, не чекаючи оновлення сайту ---
-                info = (resp.get("data") or {}).get(a["house"]) or {}
-                s0 = parse_dt(str(info.get("start_date") or ""))
-                e0 = parse_dt(str(info.get("end_date") or ""))
-                site_off = bool(s0 and e0 and s0 <= now <= e0)
-                sched_seen = st.setdefault("sched_seen", {})
-                sched_notified = st.setdefault("sched_notified", {})
-                if fact and group:
-                    cur = next(((s, e) for s, e in schedule_intervals(fact, group, now) if s <= now < e), None)
-                    cur_key = f"off|{cur[0].isoformat()}|{cur[1].isoformat()}" if cur else "on"
-                    for cid in recipients(a, owner, guests):
-                        prev = sched_seen.get(cid)
-                        sched_seen[cid] = cur_key
-                        if prev is None or prev == cur_key:
-                            continue
-                        lbl = label if cid == owner else (a.get("guest_label") or label)
-                        text = None
-                        if cur and not site_off:
-                            text = ("⏰ Відключення за графіком (сайт ДТЕК ще не оновився)\n\n"
-                                    + address_block(resp, a["house"], lbl, fact, group, now))
-                            sched_notified[cid] = "off"
-                        elif not cur and prev.startswith("off|") and site_off:
-                            e_prev = datetime.fromisoformat(prev.split("|")[2])
-                            text = (f"🟢 <b>{esc(lbl)}</b>\nЗа графіком світло мало з'явитися о {hhmm(e_prev, now)}.\n"
-                                    f"Чекаю підтвердження з сайту ДТЕК.")
-                            sched_notified[cid] = "on"
-                        if text:
-                            try:
-                                tg_send(cid, text, html=True)
-                                if cid == owner:
-                                    log.append([stamp(), label, text.replace("\n", " | ")])
-                            except Exception as e2:  # noqa: BLE001
-                                print(f"[{label}] графік-стан не надіслано {cid}: {e2}", file=sys.stderr)
-
-                # --- поточне відключення (дані сайту) ---
-                fp = fingerprint(resp, a["house"])
-                guest_fp = st.setdefault("guest_fp", {})
                 for cid in recipients(a, owner, guests):
-                    is_owner = cid == owner
-                    prev_fp = st.get("fp") if is_owner else guest_fp.get(cid)
-                    if prev_fp == fp:
-                        continue
-                    lbl = label if is_owner else (a.get("guest_label") or label)
-                    text = address_block(resp, a["house"], lbl, fact, group, now)
-                    if prev_fp is None:
-                        text = "🔌 Моніторинг запущено\n\n" + text
-                    elif sched_notified.get(cid) == "off" and site_off:
-                        text = "✅ Сайт ДТЕК підтвердив відключення\n\n" + text
-                        sched_notified.pop(cid, None)
-                    elif sched_notified.get(cid) == "on" and not site_off:
-                        text = "✅ Сайт ДТЕК підтвердив: світло є\n\n" + text
-                        sched_notified.pop(cid, None)
-                    try:
-                        tg_send(cid, text, html=True)
-                        if is_owner:
-                            st["fp"] = fp
-                            log.append([stamp(), label, humanize(resp, a["house"], label).replace("\n", " | ")])
-                        else:
-                            guest_fp[cid] = fp
-                    except Exception as e:  # noqa: BLE001
-                        print(f"[{label}] не вдалося надіслати {cid}: {e}", file=sys.stderr)
-                        if is_owner:
-                            failed.append(label)
+                    lbl = label_for(a, cid, owner)
+                    prev = light.get(cid)
 
-                # --- погодинний графік черги ---
+                    # перший раз для цього отримувача
+                    if prev is None:
+                        light[cid] = cur_key
+                        if lt["site_off"]:
+                            confirmed[cid] = lt["site_start"].isoformat()
+                        known = migrated and (cid == owner or cid in (st.get("guest_fp") or {}))
+                        if not known:
+                            notify(cid, "🔌 Моніторинг запущено\n\n" + status_lines(lbl, lt, now), None, label)
+                        continue
+
+                    was_off = prev.startswith("off")
+                    # 1. світло вимкнули
+                    if lt["off"] and not was_off:
+                        if notify(cid, msg_off(lbl, lt, now), group, label):
+                            light[cid] = cur_key
+                            if lt["site_off"]:
+                                confirmed[cid] = lt["site_start"].isoformat()
+                            if lt["until"]:  # коротке відключення: окреме «скоро повернеться» не потрібне
+                                if (lt["until"] - now).total_seconds() <= REMIND_MIN * 60:
+                                    remind_on[cid] = lt["until"].isoformat()
+                    # 3. світло з'явилося
+                    elif not lt["off"] and was_off:
+                        if notify(cid, msg_on(lbl, lt, now), group, label):
+                            light[cid] = cur_key
+                    # світла немає, але змінився час повернення
+                    elif lt["off"] and prev != cur_key and lt["until"]:
+                        old = prev.split("|", 1)[1]
+                        try:
+                            changed = abs((datetime.fromisoformat(old) - lt["until"]).total_seconds()) >= 600
+                        except ValueError:
+                            changed = True
+                        if not changed or notify(cid, msg_off(lbl, lt, now, updated=True), None, label):
+                            light[cid] = cur_key
+
+                    # 5. підтвердження з сайту ДТЕК
+                    if lt["site_off"] and confirmed.get(cid) != lt["site_start"].isoformat():
+                        until = hhmm(lt["until"], now) if lt["until"] else "—"
+                        if notify(cid, f"✅ <b>{esc(lbl)}</b> — сайт ДТЕК підтвердив: світла немає до {until}", None, label):
+                            confirmed[cid] = lt["site_start"].isoformat()
+
+                    # 2. світло повертається скоро
+                    if lt["off"] and lt["until"]:
+                        left = (lt["until"] - now).total_seconds() / 60
+                        if 0 < left <= REMIND_MIN and remind_on.get(cid) != lt["until"].isoformat():
+                            if notify(cid, msg_back_soon(lbl, lt, now), None, label):
+                                remind_on[cid] = lt["until"].isoformat()
+
+                    # 4. відключення скоро
+                    nxt = lt["next"]
+                    if not lt["off"] and nxt:
+                        left = (nxt[0] - now).total_seconds() / 60
+                        if 0 < left <= REMIND_MIN and remind_off.get(cid) != nxt[0].isoformat():
+                            if notify(cid, msg_soon_off(lbl, nxt, now), group, label):
+                                remind_off[cid] = nxt[0].isoformat()
+
+                # 6. графік змінився (один раз на чергу для кожного отримувача)
                 if fact and group:
                     smap = schedule_map(fact, group, now)
-                    sched = st.setdefault("sched", {})
+                    seen = sched_sent.setdefault(group, {})
+                    old_sched = st.get("sched") or {}
                     for cid in recipients(a, owner, guests):
-                        prev = sched.get(cid) or {}
-                        if not smap or all(prev.get(d) == v for d, v in smap.items()):
-                            continue
-                        lbl = label if cid == owner else (a.get("guest_label") or label)
-                        text = schedule_text(smap, lbl, group, fact, now)
-                        try:
-                            tg_send(cid, text, html=True)
-                            sched[cid] = smap
-                            if cid == owner:
-                                log.append([stamp(), label, text.replace("\n", " | ")])
-                        except Exception as e:  # noqa: BLE001
-                            print(f"[{label}] графік не надіслано {cid}: {e}", file=sys.stderr)
-
-                    # --- нагадування перед наступним відключенням за графіком ---
-                    upcoming = [(s, e) for s, e in schedule_intervals(fact, group, now)
-                                if 0 < (s - now).total_seconds() <= REMIND_MIN * 60]
-                    if upcoming:
-                        s, e = upcoming[0]
-                        reminded = st.setdefault("reminded", {})
-                        for cid in recipients(a, owner, guests):
-                            if reminded.get(cid) == s.isoformat():
+                        prev_map = seen.get(cid)
+                        if prev_map is None:
+                            prev_map = old_sched.get(cid)  # з попередньої версії
+                            if prev_map is None:
+                                seen[cid] = smap
                                 continue
-                            lbl = label if cid == owner else (a.get("guest_label") or label)
-                            text = (f"⚠️ <b>{esc(lbl)}</b>\n"
-                                    f"Через <b>{dur((s - now).total_seconds() / 60)}</b> відключення за графіком: "
-                                    f"о {s:%H:%M} на <b>{dur((e - s).total_seconds() / 60)}</b> до {hhmm(e, now)}")
-                            try:
-                                tg_send(cid, text, html=True)
-                                reminded[cid] = s.isoformat()
-                            except Exception as e2:  # noqa: BLE001
-                                print(f"[{label}] нагадування не надіслано {cid}: {e2}", file=sys.stderr)
+                        if not smap or all(prev_map.get(d) == v for d, v in smap.items()):
+                            seen[cid] = {**prev_map, **smap} if prev_map else smap
+                            continue
+                        if notify(cid, msg_schedule(group, smap, fact, now), None, label):
+                            seen[cid] = smap
+                    st.pop("sched", None)
 
+                st.pop("fp", None)
+                st.pop("guest_fp", None)
                 st["failing"] = False
             except Exception as e:  # noqa: BLE001
                 print(f"[{label}] помилка: {e}", file=sys.stderr)
