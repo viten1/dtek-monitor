@@ -524,7 +524,7 @@ def status_lines(lbl, lt, now) -> str:
         if lt["until"]:
             lines.append(f"Повернеться о <b>{hhmm(lt['until'], now)}</b> · через <b>{dur((lt['until'] - now).total_seconds() / 60)}</b>")
         if lt["next"]:
-            lines.append(next_line(lt["next"], now, "Далі: відключення"))
+            lines.append(next_line(lt["next"], now, "Далі відключення"))
     else:
         lines = [f"🟢 <b>{esc(lbl)}</b> — світло є"]
         if lt["next"]:
@@ -672,6 +672,31 @@ def tg_photo(chat_id: str, png: bytes, caption: str) -> None:
         raise RuntimeError(f"sendPhoto: {res}")
 
 
+
+MARK = "\x00"
+
+
+def to_template(text: str, lbl: str) -> str:
+    return text.replace(f"<b>{esc(lbl)}</b>", f"<b>{MARK}</b>")
+
+
+def merge_items(items: list) -> list:
+    """items: [(key, template, label)] -> [(key, text, labels)] — однакові повідомлення об'єднуються."""
+    order, groups = [], {}
+    for key, tpl, lbl in items:
+        k = (key, tpl)
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        if lbl not in groups[k]:
+            groups[k].append(lbl)
+    out = []
+    for k in order:
+        labels = groups[k]
+        joined = " і ".join(esc(x) for x in labels)
+        out.append((k[0], k[1].replace(MARK, joined), labels))
+    return out
+
 # ---------- state ----------
 
 def _http_json(url: str, data: bytes | None = None) -> dict:
@@ -807,12 +832,15 @@ def main() -> int:
                         parts.append(f"⚠️ <b>{esc(lbl)}</b>: не вдалося отримати дані ({esc(str(err)[:150])})")
                         continue
                     lt = light_state(resp, a["house"], fact, group, tnow)
-                    parts.append(status_lines(lbl, lt, tnow))
+                    parts.append((None, to_template(status_lines(lbl, lt, tnow), lbl), lbl))
                     if fact and group and group not in groups:
                         groups.append(group)
                 if not parts:
                     continue
-                text = f"📍 <b>Поточний стан</b> · {tnow:%H:%M}\n\n" + "\n\n".join(parts)
+                parts = [p if isinstance(p, str) else p for p in parts]
+                merged = merge_items([p for p in parts if not isinstance(p, str)])
+                blocks = [p for p in parts if isinstance(p, str)] + [t for _, t, _ in merged]
+                text = f"📍 <b>Поточний стан</b> · {tnow:%H:%M}\n\n" + "\n\n".join(blocks)
                 for g in groups:
                     text += "\n\n" + day_schedule_text(fact, g, tnow)
                 try:
@@ -836,21 +864,23 @@ def main() -> int:
                 images[group] = day_image(fact, group, now) if (fact and group) else None
             return images[group]
 
-        def notify(cid, text, group=None, label=""):
-            img = picture(group) if (group and SEND_IMAGES) else None
-            try:
-                if img:
-                    tg_photo(cid, img, text)
-                else:
+        outbox = []  # (cid, template, label, display_label)
+
+        def notify(cid, text, group=None, label="", lbl=None):
+            outbox.append((cid, to_template(text, lbl) if lbl else text, lbl or label, label))
+            return True
+
+        def flush_outbox():
+            for cid, text, labels in merge_items([(c, t, l) for c, t, l, _ in outbox]):
+                try:
                     tg_send(cid, text, html=True)
-                if cid == owner:
-                    log.append([stamp(), label, re.sub(r"<[^>]+>", "", text).replace("\n", " | ")])
-                return True
-            except Exception as e:  # noqa: BLE001
-                print(f"[{label}] не надіслано {cid}: {e}", file=sys.stderr)
-                return False
+                    if cid == owner:
+                        log.append([stamp(), " і ".join(labels), re.sub(r"<[^>]+>", "", text).replace("\n", " | ")])
+                except Exception as e:  # noqa: BLE001
+                    print(f"не надіслано {cid}: {e}", file=sys.stderr)
 
         sched_sent = state.setdefault("_sched_seen", {})  # графік: група -> {cid: smap}
+        plan = []  # нагадування для Apps Script
 
         for a in addresses:
             key = f'{a["city"]}|{a["street"]}|{a["house"]}'
@@ -878,6 +908,28 @@ def main() -> int:
                     lbl = label_for(a, cid, owner)
                     prev = light.get(cid)
 
+                    # 2/4. нагадування рівно за 30 і 15 хв — надсилає Apps Script щохвилини
+                    for mins in (30, 15):
+                        if lt["off"] and lt["until"]:
+                            u = lt["until"]
+                            at = u - timedelta(minutes=mins)
+                            if at > now - timedelta(minutes=5):
+                                line2 = f"о {hhmm(u, now)}"
+                                if lt["next"]:
+                                    s1 = lt["next"][0]
+                                    line2 += f" · далі світло буде <b>{dur((s1 - u).total_seconds() / 60)}</b>, до {hhmm(s1, now)}"
+                                plan.append({"id": f"{cid}|on|{u.isoformat()}|{mins}", "at": int(at.timestamp() * 1000),
+                                             "chat": cid, "lbl": lbl, "text": f"🟢 <b>{esc(lbl)}</b> — світло з'явиться через <b>{mins} хв</b>\n{line2}"})
+                        nxt = lt["next"]
+                        if nxt:
+                            s1, e1 = nxt
+                            at = s1 - timedelta(minutes=mins)
+                            if at > now - timedelta(minutes=5):
+                                plan.append({"id": f"{cid}|off|{s1.isoformat()}|{mins}", "at": int(at.timestamp() * 1000),
+                                             "chat": cid, "lbl": lbl, "text": (f"⚠️ <b>{esc(lbl)}</b> — відключення через <b>{mins} хв</b>\n"
+                                                                   f"о {hhmm(s1, now)} на <b>{dur((e1 - s1).total_seconds() / 60)}</b>, до {hhmm(e1, now)}")})
+
+
                     # перший раз для цього отримувача
                     if prev is None:
                         light[cid] = cur_key
@@ -885,13 +937,13 @@ def main() -> int:
                             confirmed[cid] = lt["site_start"].isoformat()
                         known = migrated and (cid == owner or cid in (st.get("guest_fp") or {}))
                         if not known:
-                            notify(cid, "🔌 Моніторинг запущено\n\n" + status_lines(lbl, lt, now), None, label)
+                            notify(cid, "🔌 Моніторинг запущено\n\n" + status_lines(lbl, lt, now), None, label, lbl)
                         continue
 
                     was_off = prev.startswith("off")
                     # 1. світло вимкнули
                     if lt["off"] and not was_off:
-                        if notify(cid, msg_off(lbl, lt, now), group, label):
+                        if notify(cid, msg_off(lbl, lt, now), group, label, lbl):
                             light[cid] = cur_key
                             if lt["site_off"]:
                                 confirmed[cid] = lt["site_start"].isoformat()
@@ -900,7 +952,7 @@ def main() -> int:
                                     remind_on[cid] = lt["until"].isoformat()
                     # 3. світло з'явилося
                     elif not lt["off"] and was_off:
-                        if notify(cid, msg_on(lbl, lt, now), group, label):
+                        if notify(cid, msg_on(lbl, lt, now), group, label, lbl):
                             light[cid] = cur_key
                     # світла немає, але змінився час повернення
                     elif lt["off"] and prev != cur_key and lt["until"]:
@@ -909,23 +961,8 @@ def main() -> int:
                             changed = abs((datetime.fromisoformat(old) - lt["until"]).total_seconds()) >= 600
                         except ValueError:
                             changed = True
-                        if not changed or notify(cid, msg_off(lbl, lt, now, updated=True), None, label):
+                        if not changed or notify(cid, msg_off(lbl, lt, now, updated=True), None, label, lbl):
                             light[cid] = cur_key
-
-                    # 2. світло повертається скоро
-                    if lt["off"] and lt["until"]:
-                        left = (lt["until"] - now).total_seconds() / 60
-                        if 0 < left <= REMIND_MIN and remind_on.get(cid) != lt["until"].isoformat():
-                            if notify(cid, msg_back_soon(lbl, lt, now), None, label):
-                                remind_on[cid] = lt["until"].isoformat()
-
-                    # 4. відключення скоро
-                    nxt = lt["next"]
-                    if not lt["off"] and nxt:
-                        left = (nxt[0] - now).total_seconds() / 60
-                        if 0 < left <= REMIND_MIN and remind_off.get(cid) != nxt[0].isoformat():
-                            if notify(cid, msg_soon_off(lbl, nxt, now), group, label):
-                                remind_off[cid] = nxt[0].isoformat()
 
                 # 6. графік змінився (один раз на чергу для кожного отримувача)
                 if fact and group:
@@ -942,7 +979,7 @@ def main() -> int:
                         if not smap or all(prev_map.get(d) == v for d, v in smap.items()):
                             seen[cid] = {**prev_map, **smap} if prev_map else smap
                             continue
-                        if notify(cid, msg_schedule(group, smap, fact, now), None, label):
+                        if notify(cid, msg_schedule(group, smap, fact, now), None, label, lbl):
                             seen[cid] = smap
                     st.pop("sched", None)
 
@@ -960,6 +997,13 @@ def main() -> int:
                     log.append([stamp(), label, f"Помилка: {str(e)[:200]}"])
                 state.setdefault(key, {})["failing"] = True
 
+        flush_outbox()
+        merged_plan = []
+        for (chat, at), tpl_text, labels in merge_items(
+                [((it["chat"], it["at"]), to_template(it["text"], it["lbl"]), it["lbl"]) for it in plan]):
+            ids = "+".join(it["id"] for it in plan if it["chat"] == chat and it["at"] == at and it["lbl"] in labels)
+            merged_plan.append({"id": ids, "at": at, "chat": chat, "text": tpl_text})
+        state["_plan"] = merged_plan
         browser.close()
 
     try:
