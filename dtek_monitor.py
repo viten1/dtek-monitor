@@ -897,6 +897,8 @@ def main() -> int:
                 if group:
                     st["group"] = group
                 lt = light_state(resp, a["house"], fact, group, now)
+                ivs = schedule_intervals(fact, group, now) if (fact and group) else []
+                cur_iv = next(((s0_, e0_) for s0_, e0_ in ivs if s0_ <= now < e0_), None)
                 cur_key = f"off|{lt['until'].isoformat()}" if lt["off"] and lt["until"] else ("off|?" if lt["off"] else "on")
                 light = st.setdefault("light", {})
                 confirmed = st.setdefault("confirmed", {})
@@ -930,6 +932,27 @@ def main() -> int:
                                                                    f"о {hhmm(s1, now)} на <b>{dur((e1 - s1).total_seconds() / 60)}</b>, до {hhmm(e1, now)}")})
 
 
+                    # точні події за графіком: «світло вимкнули» о початку, «світло є» о кінці відключення
+                    planned = st.setdefault("planned", {}).setdefault(cid, [])
+                    for s1, e1 in ivs[:4]:
+                        after = [iv for iv in ivs if iv[0] > e1]
+                        if s1 > now - timedelta(minutes=5):
+                            fake = {"until": e1, "next": after[0] if after else None, "has_schedule": True}
+                            plan.append({"id": f"{cid}|ev_off|{s1.isoformat()}", "at": int(s1.timestamp() * 1000),
+                                         "chat": cid, "lbl": lbl, "text": msg_off(lbl, fake, s1)})
+                            if s1.isoformat() not in planned:
+                                planned.append(s1.isoformat())
+                        site_overrides = (lt["site_off"] and lt["until"] and s1 <= now < e1
+                                          and abs((lt["until"] - e1).total_seconds()) >= 600)
+                        if e1 > now - timedelta(minutes=5) and not site_overrides:
+                            fake = {"next": after[0] if after else None, "has_schedule": True}
+                            plan.append({"id": f"{cid}|ev_on|{e1.isoformat()}", "at": int(e1.timestamp() * 1000),
+                                         "chat": cid, "lbl": lbl, "text": msg_on(lbl, fake, e1)})
+                            if e1.isoformat() not in planned:
+                                planned.append(e1.isoformat())
+                    del planned[:-30]
+
+
                     # перший раз для цього отримувача
                     if prev is None:
                         light[cid] = cur_key
@@ -942,8 +965,17 @@ def main() -> int:
 
                     was_off = prev.startswith("off")
                     # 1. світло вимкнули
-                    if lt["off"] and not was_off:
-                        if notify(cid, msg_off(lbl, lt, now), group, label, lbl):
+                    pl = (st.get("planned") or {}).get(cid) or []
+                    by_schedule_off = bool(cur_iv) and cur_iv[0].isoformat() in pl and \
+                        (not lt["until"] or abs((lt["until"] - cur_iv[1]).total_seconds()) < 600)
+                    by_schedule_on = was_off and prev.split("|", 1)[1] in pl
+                    if lt["off"] and not was_off and by_schedule_off:
+                        light[cid] = cur_key  # уже надіслано рівно за графіком
+                    elif not lt["off"] and was_off and by_schedule_on:
+                        light[cid] = cur_key
+                    elif lt["off"] and not was_off:
+                        already = bool(cur_iv) and cur_iv[0].isoformat() in pl  # «вимкнули» вже пішло за графіком
+                        if notify(cid, msg_off(lbl, lt, now, updated=already), group, label, lbl):
                             light[cid] = cur_key
                             if lt["site_off"]:
                                 confirmed[cid] = lt["site_start"].isoformat()
